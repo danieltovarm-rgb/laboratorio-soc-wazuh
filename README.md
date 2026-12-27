@@ -41,3 +41,14 @@ en el equipo de origen. La recepción en el SIEM queda pendiente.
 Importar la máquina virtual de Wazuh y acceder al panel desde Windows.
 Después, conectar Kali, generar una nueva marca `SOC-002` y comprobar
 si puedo localizarla desde el SIEM.
+
+## Prueba 02 — Acceso al dashboard de Wazuh
+
+Abrí el dashboard de Wazuh desde el navegador de mi equipo Windows 11
+e inicié sesión correctamente. Con esto verifiqué el acceso a la consola
+de administración del laboratorio.
+
+![Dashboard de Wazuh abierto desde Windows](02-dashboard-wazuh.jpeg)
+
+**Siguiente prueba:** verificar la conectividad desde Kali y registrar
+la VM como equipo monitoreado.
