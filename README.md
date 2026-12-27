@@ -50,5 +50,316 @@ de administración del laboratorio.
 
 ![Dashboard de Wazuh abierto desde Windows](02-dashboard-wazuh.jpeg)
 
-**Siguiente prueba:** verificar la conectividad desde Kali y registrar
-la VM como equipo monitoreado.
+## Prueba 03 — Registro del agente Kali en Wazuh
+
+Desde Kali (`192.168.56.102`) comprobé que el puerto TCP 1517 del servidor
+Wazuh (`192.168.56.101`) estaba abierto. Registré el agente con un token
+y verifiqué el resultado desde ambos equipos.
+
+- En Kali, el log del agente registró `Token bootstrap: enrollment succeeded`
+  el 27/12/2026 a las 17:28:55.
+- En el dashboard, `kali-lab` apareció con ID `002`, versión `5.0.0`
+  y estado `active`.
+
+![Agente kali-lab activo en Wazuh](03-agente-kali-activo.webp)
+
+## Prueba 04 — Seguimiento de un evento de Kali a Wazuh
+
+**Objetivo.** Generar un evento identificable en Kali y comprobar hasta
+dónde puedo seguirlo: registro local, recolección por el agente y recepción
+en el servidor Wazuh.
+
+### 1. Identificación de la fuente de registros
+
+Antes de generar el evento, consulté la configuración local del agente en Kali:
+
+```bash
+sudo sed -n '/<localfile>/,/<\/localfile>/p' /var/ossec/etc/ossec.conf
+```
+
+El comando muestra los bloques `<localfile>`, donde se definen las fuentes
+de registros. Este fue el bloque relevante para la prueba:
+
+```xml
+<localfile>
+  <log_format>journald</log_format>
+  <location>journald</location>
+</localfile>
+```
+
+**Interpretación.** El agente tiene configurada la lectura del journal de
+systemd. Es la misma fuente donde observé `SOC-001` mediante `journalctl`.
+El siguiente paso es generar una marca nueva con el agente activo y
+verificarla primero en el equipo de origen.
+
+### 2. Generación y verificación local de SOC-002
+
+Con el agente `kali-lab` activo, generé un mensaje con la etiqueta
+`soc-lab` y consulté las entradas recientes de esa etiqueta:
+
+```bash
+logger -t soc-lab "SOC-002 prueba de recoleccion con agente activo"
+journalctl -t soc-lab --since "5 minutes ago" --no-pager
+```
+
+**Resultado observado en Kali:**
+
+```text
+Dec 27 17:38:55 kali soc-lab[25448]: SOC-002 prueba de recoleccion con agente activo
+```
+
+Después busqué referencias a `journald` en el registro interno del agente:
+
+```bash
+sudo grep -i 'journald' /var/ossec/logs/ossec.log | tail -n 10
+```
+
+La búsqueda no devolvió coincidencias. Hasta este punto confirmé que el
+evento existe en el journal de Kali. Su recepción en Wazuh sigue pendiente
+de verificación.
+
+### 3. Búsqueda de SOC-002 en Wazuh
+
+Una vez localizado `SOC-002` en Kali, abrí **Dev Tools** en el dashboard
+de Wazuh desde Windows. Busqué la frase del mensaje en los índices de
+eventos normalizados y de eventos en bruto:
+
+```http
+GET /wazuh-events-v5-*,wazuh-events-raw-v5/_search?ignore_unavailable=true
+{
+  "size": 5,
+  "query": {
+    "multi_match": {
+      "query": "SOC-002 prueba de recoleccion con agente activo",
+      "type": "phrase"
+    }
+  }
+}
+```
+
+**Resultado observado:** la consulta finalizó sin errores en los 9 shards
+consultados. El campo `hits.total.value` devolvió `0`.
+
+Para interpretar ese resultado, comprobé si el indexador estaba configurado
+para conservar los eventos en bruto:
+
+```http
+GET /.wazuh-settings/_search?filter_path=hits.hits._source&pretty
+```
+
+El valor devuelto fue:
+
+```json
+{
+  "engine": {
+    "index_raw_events": false
+  }
+}
+```
+
+**Interpretación.** En el momento de la consulta, la indexación en bruto
+estaba desactivada. Había verificado la existencia de `SOC-002` en Kali,
+pero los resultados disponibles no permitían determinar si el servidor
+había recibido ese mensaje.
+
+### 4. Activación de la indexación en bruto y prueba con SOC-003
+
+Para poder buscar el contenido original de los siguientes eventos,
+habilité su indexación desde **Dev Tools**:
+
+```http
+PUT /_plugins/_setup/settings
+{
+  "engine": {
+    "index_raw_events": true
+  }
+}
+```
+
+Wazuh respondió:
+
+```json
+{
+  "message": "Settings updated successfully.",
+  "status": 200
+}
+```
+
+El código `200` confirmó que Wazuh aceptó el cambio. Usé una marca nueva
+para distinguir los mensajes generados después de esta solicitud.
+En la terminal de **Kali** ejecuté:
+
+```bash
+logger -t soc-lab "SOC-003 prueba de indexacion en bruto"
+journalctl -t soc-lab --since "5 minutes ago" --no-pager -o short-iso
+```
+
+**Resultado observado en Kali:**
+
+```text
+2026-12-27T17:50:38-05:00 kali soc-lab[31239]: SOC-003 prueba de indexacion en bruto
+```
+
+El formato `short-iso` incluyó la zona horaria. Las `17:50:38` en Kali
+(UTC−5) equivalen a las `22:50:38 UTC`, referencia que utilicé para
+comparar los registros locales con los del servidor.
+
+En **Dev Tools** busqué la nueva marca en el índice de eventos en bruto:
+
+```http
+GET /wazuh-events-raw-v5/_search
+{
+  "size": 3,
+  "query": {
+    "multi_match": {
+      "query": "SOC-003 prueba de indexacion en bruto",
+      "type": "phrase"
+    }
+  }
+}
+```
+
+**Resultado observado:** `hits.total.value: 0`, sin errores de consulta.
+`SOC-003` quedó confirmado en el journal local. Como no registré el momento
+exacto en que el manager aplicó el cambio, quedó sin determinar si la
+indexación en bruto ya estaba operativa cuando se generó esta marca.
+
+### 5. Diagnóstico del índice y del origen de los eventos
+
+La búsqueda por frase dejó dos preguntas abiertas: ¿había documentos en
+el índice? Y, si los había, ¿de qué agente procedían? Para responderlas
+consulté los tres documentos más recientes sin filtrar por mensaje:
+
+```http
+GET /wazuh-events-raw-v5/_search
+{
+  "size": 3,
+  "track_total_hits": true,
+  "sort": [
+    { "@timestamp": "desc" }
+  ],
+  "query": {
+    "match_all": {}
+  }
+}
+```
+
+**Resultado observado:** había **26 documentos** en el momento de la
+consulta. Los tres documentos mostrados correspondían al agente `001`,
+de nombre `wazuh`. El campo `event.original` contenía registros de
+`journald` del proceso `opensearch-dashboards`, incluida actividad
+generada al utilizar Dev Tools.
+
+Esto confirmó que la indexación en bruto funcionaba para el propio
+servidor. Para averiguar si también había datos de Kali, filtré por su
+identificador de agente, `002`, independientemente del contenido del mensaje:
+
+```http
+GET /wazuh-events-raw-v5/_search
+{
+  "size": 30,
+  "track_total_hits": true,
+  "_source": ["@timestamp", "wazuh.agent.id", "wazuh.agent.name", "event.original"],
+  "query": {
+    "term": {
+      "wazuh.agent.id": "002"
+    }
+  },
+  "sort": [
+    { "@timestamp": "desc" }
+  ]
+}
+```
+
+**Resultado observado:** `hits.total.value: 0`.
+
+Como control positivo, apliqué el mismo filtro al agente `001`. Elegí ese
+ID porque acababa de verlo en documentos del mismo índice. Utilicé `_count`
+porque solo necesitaba saber cuántos documentos coincidían:
+
+```http
+GET /wazuh-events-raw-v5/_count
+{
+  "query": {
+    "term": {
+      "wazuh.agent.id": "001"
+    }
+  }
+}
+```
+
+**Resultado observado:** `count: 41`. El filtro recuperó documentos del
+agente conocido. Los conteos de 26 y 41 corresponden a consultas hechas en
+momentos distintos mientras seguían ingresando registros.
+
+### 6. Verificación de extremo a extremo con SOC-004
+
+Con la indexación en bruto ya comprobada en el servidor, generé una nueva
+marca en **Kali**:
+
+```bash
+logger -t soc-lab "SOC-004 prueba con indexacion verificada"
+journalctl -t soc-lab --since "2 minutes ago" --no-pager -o short-iso
+```
+
+En **Dev Tools** repetí la consulta por `wazuh.agent.id: "002"`, esta vez
+con `size: 5` y orden descendente por `@timestamp`.
+
+**Primera observación:** la consulta encontró **14 documentos de
+`kali-lab`**. Entre los cinco más recientes aparecían registros de
+`journald` de `systemd`, `dbus-daemon` y el kernel de Kali. Uno de ellos
+contenía esta línea:
+
+```text
+1:journald:Dec 27 22:57:39 kali systemd[961]: Started xfconfd.service - Xfce configuration service.
+```
+
+Con eso confirmé que Wazuh ya estaba recibiendo registros del journal de
+Kali. Para localizar la marca que yo había generado, consulté hasta 100
+documentos de ese agente y limité la respuesta al total de coincidencias
+y al campo `event.original`:
+
+```http
+GET /wazuh-events-raw-v5/_search?filter_path=hits.total,hits.hits._source.event.original
+{
+  "size": 100,
+  "query": {
+    "term": {
+      "wazuh.agent.id": "002"
+    }
+  },
+  "sort": [
+    { "@timestamp": "desc" }
+  ]
+}
+```
+
+**Resultado final:** en esta consulta había **18 documentos** del agente
+`002`. El primer resultado contenía exactamente la marca buscada:
+
+```text
+1:journald:Dec 27 22:57:50 kali soc-lab[34838]: SOC-004 prueba con indexacion verificada
+```
+
+El filtro vinculó el documento con el agente `002` (`kali-lab`). El
+contenido original identificó la fuente `journald`, el equipo `kali`,
+la etiqueta `soc-lab` y el texto de prueba `SOC-004`. La marca apareció
+en una consulta posterior, cuando el total había pasado de 14 a 18;
+durante la investigación siguieron ingresando eventos.
+
+### 7. Conclusión de la Prueba 04
+
+| Marca | Evidencia obtenida | Resultado |
+|---|---|---|
+| `SOC-002` | Entrada en `journalctl` a las `17:38:55`. La búsqueda en Wazuh devolvió 0 coincidencias y, al consultar la configuración, la indexación en bruto estaba desactivada. | Generación local verificada. Recepción en el servidor sin confirmar. |
+| `SOC-003` | Entrada en `journalctl` a las `17:50:38-05:00`. Wazuh había aceptado el cambio de configuración; la búsqueda por frase devolvió 0 coincidencias. | Generación local verificada. Recepción en el servidor sin confirmar. |
+| `SOC-004` | Documento recuperado en `wazuh-events-raw-v5` mediante el filtro por agente `002`, con la etiqueta y el mensaje exactos en `event.original`. | Recepción e indexación verificadas de extremo a extremo. |
+
+**Objetivo cumplido.** Seguí un mensaje generado con `logger` en Kali
+hasta su consulta en el dashboard de Wazuh. Durante el diagnóstico
+verifiqué por separado la conexión del agente, el funcionamiento del
+índice y el origen del documento. La evidencia decisiva fue recuperar
+mi propia marca `SOC-004` bajo el ID del equipo que la generó.
+
+**Siguiente etapa:** crear una regla de detección y comprobar, con un
+caso de prueba y un control, bajo qué condiciones un evento genera una alerta.
