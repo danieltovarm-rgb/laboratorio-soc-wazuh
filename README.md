@@ -514,4 +514,62 @@ Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session opened for use
 
 **Objetivo cumplido.** Validé la lógica de la regla en el espacio `Test` con un caso positivo y un control. La apertura era un control útil porque también contenía `CRON` y `root`: una regla basada únicamente en esos dos campos habría coincidido con ambos registros. Al incluir `event.action: session-ended`, la regla seleccionó únicamente el cierre en el par evaluado.
 
-**Siguiente etapa.** Configurar un detector que ejecute la regla sobre eventos nuevos de Kali y verificar un hallazgo en el dashboard. Esa prueba permitirá documentar su funcionamiento con la telemetría que ingresa al laboratorio.
+## Prueba 06 — Detección automática de un cierre de sesión de CRON
+
+**Objetivo.** Comprobar que la regla validada en la Prueba 05 genera un hallazgo cuando Wazuh recibe un evento nuevo de Kali. Para verificarlo, comparé el registro observado en la terminal con el documento generado por el detector.
+
+### 1. Activación del detector
+
+Promoví la regla desde `Test` a `Custom`. En **Ruleset management → Detectors**, configuré el detector para evaluar la regla sobre los eventos normalizados de actividad del sistema.
+
+| Parámetro | Configuración |
+|---|---|
+| Fuente de datos | `wazuh-events-v5-system-activity` |
+| Regla | `Laboratorio - Cierre de sesión de root por CRON` |
+| Intervalo de ejecución | 2 minutos |
+| Fecha y hora de creación | 27 de diciembre de 2026, 21:18:44 (Lima, UTC−5) |
+
+### 2. Observación del evento en Kali
+
+Con el detector activo, abrí una terminal en Kali y seguí las entradas nuevas de `CRON`:
+
+```bash
+sudo journalctl -n 0 -f -t CRON -o short-iso
+```
+
+Usé `-n 0` para comenzar sin entradas anteriores, `-f` para seguir los eventos a medida que se generaban y `-o short-iso` para conservar la fecha y la zona horaria. A las `21:25:01` observé esta secuencia:
+
+```text
+2026-12-27T21:25:01-05:00 kali CRON[97844]: pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)
+2026-12-27T21:25:01-05:00 kali CRON[97846]: (root) CMD (command -v debian-sa1 > /dev/null && debian-sa1 1 1)
+2026-12-27T21:25:01-05:00 kali CRON[97844]: pam_unix(cron:session): session closed for user root
+```
+
+La apertura y el cierre de la sesión comparten el PID `97844`. La línea intermedia, con PID `97846`, registra el comando de la tarea programada. Seleccioné la tercera línea para verificar la detección: contiene la acción de cierre, el usuario `root` y el PID que después podría buscar en Wazuh.
+
+### 3. Verificación del hallazgo en Wazuh
+
+Abrí **Threat Hunting → Findings** y seleccioné el intervalo que incluía las `21:25:01`. El dashboard mostró un hallazgo. Al abrir su detalle, comparé los campos con la evidencia de Kali:
+
+| Campo del hallazgo | Valor observado |
+|---|---|
+| `event.original` | `Dec 28 02:25:01 kali CRON[97844]: pam_unix(cron:session): session closed for user root` |
+| `event.action` | `session-ended` |
+| `process.pid` | `97844` |
+| `wazuh.agent.name` / `wazuh.agent.id` | `kali-lab` / `002` |
+| `wazuh.integration.name` | `system-auth` |
+| `wazuh.rule.title` | `Laboratorio - Cierre de sesión de root por CRON` |
+| `wazuh.rule.level` | `low` |
+
+La hora del registro original en Wazuh, `02:25:01 UTC` del 28 de diciembre, corresponde a las `21:25:01 UTC−5` del 27 de diciembre en Kali. La coincidencia de hora, host, PID y mensaje permitió vincular el hallazgo con esa ejecución concreta.
+
+![Detalle del evento: cierre de sesión de root por CRON con PID 97844 y acción session-ended](06-hallazgo-cron-evento.png)
+
+![Detalle de la detección: agente kali-lab, integración system-auth y regla de cierre de sesión de root por CRON](06-hallazgo-cron-regla.png)
+
+### 4. Resultado y alcance
+
+**Objetivo cumplido.** El detector generó automáticamente un hallazgo a partir de actividad nueva del agente `kali-lab`. Verifiqué qué regla se activó y rastreé el hallazgo hasta la línea original del journal de Kali.
+
+La actividad observada correspondía a una tarea programada rutinaria. Su valor para el laboratorio fue permitir una validación reproducible: en la Prueba 05 comprobé que la regla distingue la apertura del cierre; en la Prueba 06 confirmé que esa misma lógica funciona con la telemetría del equipo monitoreado.
+
