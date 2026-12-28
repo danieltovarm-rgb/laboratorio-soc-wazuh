@@ -1,24 +1,27 @@
-# Laboratorio SOC con Wazuh 5.0: detección y triaje de eventos Linux
+# Laboratorio SOC con Wazuh 5.0: detección, correlación y triaje de eventos Linux
 
-Validé la recolección de registros de Kali Linux con una marca controlada (`SOC-004`). Después configuré una regla para distinguir la apertura del cierre de una sesión de `root` por `CRON`. Un cierre posterior generó un hallazgo que vinculé con el proceso `CRON[97844]`. Su hora, usuario y comando coincidían con una tarea de `/etc/cron.d/sysstat`. Clasifiqué la ejecución como actividad esperada y documenté la decisión de no escalarla.
+Laboratorio de monitoreo de extremo a extremo con Wazuh 5.0.0 y Kali Linux en VirtualBox. En la primera etapa validé la recolección de registros (`journald`), creé una regla personalizada para cierres de sesión de `root` por `CRON` y realicé el triaje manual de un hallazgo (`sysstat`). En la segunda etapa implementé correlación temporal con OpenSearch Alerting y `Painless` para detectar cinco o más fallos SSH seguidos de un acceso exitoso (MITRE ATT&CK T1110), integré notificaciones automáticas a Discord vía webhook y resolví una incidencia de indexación tras un reinicio del servidor.
 
-| Validación | Resultado | Evidencia |
-|---|---|---|
-| Recepción de telemetría | Recuperé el mensaje exacto bajo el agente `002`. | [Prueba 04](#p04) |
-| Comportamiento de la regla | Un cierre produjo una coincidencia. La apertura del mismo proceso produjo cero. | [Prueba 05](#p05) |
-| Detección en vivo | Identifiqué el PID del journal en el hallazgo de Wazuh. | [Prueba 06](#p06) |
-| Triaje manual | Distinguí la tarea programada de otra que usaba el mismo ejecutable. | [Prueba 07](#p07) |
+| Etapa | Validación | Resultado | Evidencia |
+|---|---|---|---|
+| **1 — Detección y triaje** | Recepción de telemetría | Recuperé el mensaje exacto `SOC-004` bajo el agente `002`. | [Prueba 04](#p04) |
+| **1 — Detección y triaje** | Comportamiento de la regla | Un cierre `CRON` produjo coincidencia; la apertura del mismo PID produjo cero. | [Prueba 05](#p05) |
+| **1 — Detección y triaje** | Detección en vivo | Identifiqué el PID `97844` del journal en el hallazgo de Wazuh. | [Prueba 06](#p06) |
+| **1 — Detección y triaje** | Triaje manual | Clasifiqué la ejecución como tarea programada esperada (`/etc/cron.d/sysstat`). | [Prueba 07](#p07) |
+| **2 — Correlación y alertas** | Trazabilidad SSH | Vinculé un login exitoso y un fallo real entre `journald`, eventos y hallazgos. | [Prueba 08](#p08) |
+| **2 — Correlación y alertas** | Monitor de correlación | Dedupliqué 4 hallazgos por intento y validé el umbral (4 vs. 5 fallos) en `Painless`. | [Prueba 09](#p09) |
+| **2 — Correlación y alertas** | Notificación y operación | Envié alertas automáticas a Discord y recuperé el flujo tras un reinicio. | [Prueba 10](#p10) |
 
 ## Entorno y reproducción
 
 | Componente | Función y configuración observada |
 |---|---|
 | Windows 11 y Oracle VirtualBox | Anfitrión de las máquinas virtuales y acceso al dashboard por HTTPS. |
-| Servidor Wazuh 5.0.0 | Dashboard y componentes centrales en `192.168.56.101`. Agente local `001`. |
+| Servidor Wazuh 5.0.0 | Dashboard y componentes centrales. Agente local `001`. `eth1` (host-only): `192.168.56.101/24`. `eth0` (NAT): `10.0.3.15/24` (añadida en la Prueba 10 para conectividad saliente hacia Discord). |
 | Kali GNU/Linux 2026.2 | Host `kali`, agente Wazuh 5.0.0 registrado como `kali-lab` (`002`). Interfaz del laboratorio `eth1`: `192.168.56.102/24`. |
-| Tiempo | Horas locales de Lima (UTC−5). La Prueba 06 compara la hora del journal con la del evento en UTC. |
+| Tiempo | Etapa 1 en hora local de Lima (UTC−5) comparada con UTC; Etapa 2 (pruebas SSH) documentada íntegramente en UTC. |
 
-Para reproducir el recorrido, importa la máquina virtual de Wazuh en VirtualBox, conecta las VM a una red privada común y abre el dashboard desde Windows. Registra el agente desde Kali (Prueba 03), comprueba la recolección (04), valida la regla con el par de eventos incluido (05) y activa el detector (06). La prueba en vivo depende de que el endpoint genere sesiones de CRON. La programación concreta de esta VM figura en la Prueba 07.
+Para reproducir el recorrido, importa la máquina virtual de Wazuh en VirtualBox, conecta las VM a una red privada común y abre el dashboard desde Windows. Registra el agente desde Kali (Prueba 03), comprueba la recolección (04), valida la regla con el par de eventos incluido (05) y activa el detector (06). La prueba en vivo depende de que el endpoint genere sesiones de CRON. La programación concreta de esta VM figura en la Prueba 07. En la segunda etapa, valida el par SSH (08), configura el monitor con `Painless` (09) e integra el webhook de Discord junto con la validación sintética y real (10).
 
 Adapta las IP, el ID del agente, los identificadores de evento y los intervalos de búsqueda a tu entorno. Los PID y los conteos de documentos son observaciones de esta ejecución. La indexación en bruto se habilitó para comprobar la recepción de las marcas.
 
@@ -665,6 +668,8 @@ distintos.
 
 Las horas de las pruebas SSH se expresan en **UTC**.
 
+<a id="p08"></a>
+
 ## Prueba 08 — Trazabilidad de un acceso SSH exitoso y un intento fallido
 
 **Objetivo.** Seguir dos autenticaciones de resultado conocido desde el journal
@@ -759,6 +764,8 @@ GET /wazuh-findings-v5-*/_search
 de señal necesarios para la correlación. Elegí ese índice como fuente del
 monitor para evitar sumar el evento normalizado y su hallazgo como dos
 autenticaciones independientes.
+
+<a id="p09"></a>
 
 ## Prueba 09 — Diseño y validación del monitor de correlación SSH
 
@@ -948,6 +955,8 @@ pruebas únicamente añadí un quinto fallo inmediatamente antes del éxito.
 Validé el filtro sobre telemetría real y comprobé la lógica del disparador mediante secuencias sintéticas, diferenciando correctamente los escenarios que deben activar una alerta de aquellos que no cumplen la condición establecida.
 
 Con el monitor configurado y su lógica de correlación validada, el siguiente paso consiste en integrar un canal externo de notificaciones y comprobar el funcionamiento de extremo a extremo mediante una simulación controlada de actividad SSH real. Esta validación se desarrolla en la Prueba 10.
+
+<a id="p10"></a>
 
 ## Prueba 10 — Correlación de autenticaciones SSH y notificación automática a Discord
 
