@@ -573,3 +573,54 @@ La hora del registro original en Wazuh, `02:25:01 UTC` del 28 de diciembre, corr
 
 La actividad observada correspondía a una tarea programada rutinaria. Su valor para el laboratorio fue permitir una validación reproducible: en la Prueba 05 comprobé que la regla distingue la apertura del cierre; en la Prueba 06 confirmé que esa misma lógica funciona con la telemetría del equipo monitoreado.
 
+## Prueba 07 — Triaje y cierre del hallazgo de CRON
+
+| Campo del ticket | Valor |
+|---|---|
+| Identificador | `SOC-007` |
+| Equipo | `kali-lab` (agente `002`) |
+| Regla | `Laboratorio - Cierre de sesión de root por CRON` |
+| Hora del evento | 27 de diciembre de 2026, `21:25:01` (Lima, UTC−5) |
+| Nivel de la regla | `low` |
+| Clasificación | Detección correcta de actividad programada esperada |
+| Decisión | Cerrado sin escalamiento |
+
+### Pregunta de investigación
+
+Wazuh detectó el cierre de una sesión de `root` por `CRON`. Para decidir si correspondía escalar el hallazgo, investigué qué comando se había ejecutado y si su usuario y horario coincidían con una tarea programada en Kali.
+
+### Evidencia y contraste
+
+En el journal de la Prueba 06, la apertura y el cierre de sesión compartían el PID `97844`. Entre ambas entradas apareció el comando de la tarea, registrado con el PID `97846`:
+
+```text
+2026-12-27T21:25:01-05:00 kali CRON[97846]: (root) CMD (command -v debian-sa1 > /dev/null && debian-sa1 1 1)
+```
+
+Para comprobar su origen, busqué el nombre del ejecutable en la configuración de cron:
+
+```bash
+sudo grep -nH -F 'debian-sa1' /etc/crontab /etc/cron.d/* 2>/dev/null
+```
+
+Encontré dos entradas de ejecución en `/etc/cron.d/sysstat`:
+
+```text
+/etc/cron.d/sysstat:6:5-55/10 * * * * root command -v debian-sa1 > /dev/null && debian-sa1 1 1
+/etc/cron.d/sysstat:9:59 23 * * * root command -v debian-sa1 > /dev/null && debian-sa1 60 2
+```
+
+| Comprobación | Lo observado en Kali | Lo configurado en la línea 6 |
+|---|---|---|
+| Horario | `21:25:01` | `5-55/10` incluye el minuto `25` de cada hora |
+| Usuario | `(root)` | `root` |
+| Comando | `command -v debian-sa1 > /dev/null && debian-sa1 1 1` | Coincidencia exacta, incluidos los argumentos `1 1` |
+
+La línea 9 también menciona el ejecutable, pero programa una ejecución a las `23:59` con argumentos `60 2`. Comparar el horario y los argumentos permitió identificar la línea 6 como la entrada que explica el evento.
+
+### Decisión del analista
+
+Cerré `SOC-007` sin escalamiento. La regla detectó correctamente el cierre de sesión y la evidencia del endpoint vincula esa sesión con una tarea programada cuyo horario, usuario y comando coinciden con la configuración observada. La conclusión se limita a esta ejecución.
+
+**Mejora identificada.** Para futuros casos, el triaje puede incorporar la línea `CRON ... CMD` junto con la apertura y el cierre. Ver el comando y sus argumentos permite distinguir entre tareas que utilizan la misma cuenta y el mismo ejecutable.
+
