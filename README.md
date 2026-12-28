@@ -361,5 +361,125 @@ verifiqué por separado la conexión del agente, el funcionamiento del
 índice y el origen del documento. La evidencia decisiva fue recuperar
 mi propia marca `SOC-004` bajo el ID del equipo que la generó.
 
-**Siguiente etapa:** crear una regla de detección y comprobar, con un
-caso de prueba y un control, bajo qué condiciones un evento genera una alerta.
+## Prueba 05 — Diseño de una regla de detección para sesiones de CRON
+
+**Objetivo.** Crear una regla que identifique cuándo `CRON` cierra una sesión de `root` en Kali. Para comprobar su precisión, elegí dos eventos reales: la apertura y el cierre de la misma sesión. La regla debe coincidir únicamente con el cierre.
+
+### 1. Del evento en bruto al evento normalizado
+
+En la Prueba 04 recuperé `SOC-004` en el índice de eventos en bruto. Antes de usarlo para diseñar una regla, comprobé si Wazuh también había generado una representación normalizada de ese mensaje. Busqué en los índices de eventos normalizados el identificador `wazuh.event.id` que obtuve del documento original:
+
+```http
+GET /wazuh-events-v5-*/_search
+{
+  "query": {
+    "term": {
+      "wazuh.event.id": "1192c7f3-f43e-49c8-bb58-0575ca54b0c3"
+    }
+  }
+}
+```
+
+**Resultado:** la consulta se completó en los ocho shards y devolvió `0` coincidencias. La recepción de `SOC-004` ya estaba confirmada; lo que seguía sin verificar era su representación normalizada.
+
+Para elegir una fuente adecuada para la regla, consulté qué eventos normalizados existían para el agente `002` (`kali-lab`):
+
+```http
+GET /wazuh-events-v5-*/_search
+{
+  "size": 5,
+  "track_total_hits": true,
+  "sort": [{ "@timestamp": "desc" }],
+  "query": {
+    "term": { "wazuh.agent.id": "002" }
+  }
+}
+```
+
+**Resultado:** había **191 documentos** en el momento de la consulta. Uno pertenecía al índice `.ds-wazuh-events-v5-system-activity-000001` y contenía un cierre de sesión de `root` gestionado por `CRON`. Elegí este evento porque la integración `system-auth` había extraído campos concretos sobre los que podía construir y probar una condición.
+
+### 2. Interpretación del evento de cierre
+
+El campo `event.original` conservaba la entrada de `journald`:
+
+```text
+Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session closed for user root
+```
+
+Comparé la línea original con los campos que Wazuh extrajo:
+
+| Campo | Valor observado | Interpretación |
+|---|---|---|
+| `wazuh.agent.id` | `002` | El registro procede del agente de Kali. |
+| `wazuh.protocol.location` | `journald` | Fuente de la que se recogió el registro. |
+| `event.dataset` | `system-auth` | Conjunto de datos al que se asignó el evento. |
+| `process.name` / `process.pid` | `CRON` / `68803` | Proceso asociado a la sesión. |
+| `user.name` | `root` | Usuario de la sesión. |
+| `event.action` | `session-ended` | Acción que quiero identificar con la regla. |
+| `event.outcome` | `success` | Resultado de la operación de sesión descrita por PAM. |
+
+Este registro permite identificar el **cierre de la sesión**. Determinar qué tarea ejecutó cron o si terminó correctamente requeriría evidencia adicional.
+
+### 3. Selección del caso positivo y del control
+
+Busqué otros eventos de `CRON` para `root` en el mismo equipo. Dejé `event.action` fuera del filtro para recuperar tanto aperturas como cierres:
+
+```http
+GET /wazuh-events-v5-system-activity/_search
+{
+  "size": 20,
+  "_source": [
+    "event.original",
+    "event.action",
+    "event.dataset",
+    "process.name",
+    "user.name"
+  ],
+  "sort": [{ "@timestamp": "desc" }],
+  "query": {
+    "bool": {
+      "filter": [
+        { "term": { "wazuh.agent.id": "002" } },
+        { "term": { "event.dataset": "system-auth" } },
+        { "term": { "process.name": "CRON" } },
+        { "term": { "user.name": "root" } }
+      ]
+    }
+  }
+}
+```
+
+Encontré la apertura asociada al mismo proceso:
+
+```text
+Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)
+```
+
+Wazuh asignó a esta entrada `event.action: session-started`. Los dos registros comparten host, proceso, PID, usuario y hora. Eso hace que la apertura sea un buen control: una regla demasiado amplia que solo comprobara `CRON` y `root` coincidiría con ambos eventos.
+
+### 4. Creación de la regla en Wazuh
+
+Creé la regla en el espacio `Draft` de **Ruleset management**. Configuré una selección que exige que se cumplan simultáneamente estas cuatro condiciones:
+
+```yaml
+detection:
+  selection:
+    event.dataset: system-auth
+    process.name: CRON
+    user.name: root
+    event.action: session-ended
+  condition: selection
+```
+
+El agente `002` delimita el equipo utilizado para la prueba. La lógica de detección utiliza el conjunto de datos, el proceso, el usuario y la acción. Esta regla de laboratorio sirve para comprobar que puedo detectar una actividad específica; un cierre rutinario de sesión de `CRON` es esperable en Linux.
+
+![Configuración de la regla de cierre de sesión de root por CRON en el espacio Draft de Wazuh](05-regla-cron-root-draft.png)
+
+### 5. Criterios de validación
+
+| Caso | Acción observada en el evento | Resultado esperado al evaluar la regla | Resultado observado de la regla |
+|---|---|---|---|
+| Positivo: cierre de la sesión de `root` por `CRON` | `session-ended` | Coincidencia | Pendiente |
+| Control: apertura de la misma sesión | `session-started` | Sin coincidencia | Pendiente |
+
+**Estado de la prueba.** La regla está creada en `Draft` y los dos eventos de prueba están identificados. El siguiente paso es evaluar la regla con ambos y registrar el resultado de cada caso.
