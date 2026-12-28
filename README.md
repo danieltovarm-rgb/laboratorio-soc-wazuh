@@ -642,6 +642,309 @@ Documenté `SOC-007` como actividad programada esperada y concluí el análisis 
 **Mejora identificada.** Para futuros casos, el triaje puede incorporar la línea `CRON ... CMD` junto con la apertura y el cierre. Ver el comando y sus argumentos permite distinguir entre tareas que utilizan la misma cuenta y el mismo ejecutable.
 
 
-## Conclusión operativa
+## Conclusión de la primera etapa
 
 El laboratorio permitió seguir la telemetría desde el endpoint hasta una decisión de triaje documentada. La regla identifica un cierre de sesión privilegiada; para interpretar el hallazgo tuve que recuperar el comando asociado y contrastarlo con la programación del equipo. En este laboratorio, la regla sirve como prueba funcional del flujo de detección. Antes de usarla en monitoreo operativo, evaluaría la frecuencia de cierres rutinarios y qué condiciones justificarían una revisión por el analista.
+
+## Segunda etapa — Correlación de eventos de autenticación SSH
+
+El objetivo de esta etapa es identificar una secuencia que merezca
+investigación: varios fallos de autenticación seguidos de un acceso exitoso
+desde el mismo origen, contra la misma cuenta y en el mismo servidor.
+
+Antes de configurar el monitor, comprobé cuántos hallazgos produce un solo
+intento de autenticación. Esta decisión resultó importante: en el laboratorio,
+una contraseña incorrecta produjo cuatro hallazgos con identificadores
+distintos.
+
+| Componente | Función en esta etapa |
+|---|---|
+| Kali Linux (`192.168.56.102`) | Cliente desde el que inicié las conexiones SSH. |
+| VM Wazuh (`192.168.56.101`) | Servidor SSH que recibió las conexiones y registró el resultado en `journald`. |
+| Agente `001` | Agente local del servidor Wazuh. Sus eventos y hallazgos fueron la fuente del monitor. |
+
+Las horas de las pruebas SSH se expresan en **UTC**.
+
+## Prueba 08 — Trazabilidad de un acceso SSH exitoso y un intento fallido
+
+**Objetivo.** Seguir dos autenticaciones de resultado conocido desde el journal
+del servidor hasta Wazuh. Para cada una, verifiqué la cuenta, el origen, la
+acción normalizada y la existencia de un hallazgo.
+
+### 1. Comprobación de conectividad y acceso legítimo
+
+Desde Kali comprobé que el servidor aceptaba conexiones TCP en el puerto 22:
+
+```bash
+nc -vz -w 3 192.168.56.101 22
+```
+
+Resultado:
+
+```text
+192.168.56.101 [192.168.56.101] 22 (ssh) open
+```
+
+En la **VM de Wazuh**, dejé abierta la consulta de eventos nuevos de SSH:
+
+```bash
+sudo journalctl -n 0 -f -u sshd -o short-iso
+```
+
+Desde **Kali**, inicié una sesión con la cuenta del laboratorio:
+
+```bash
+ssh wazuh-user@192.168.56.101
+```
+
+El servidor registró la aceptación de la contraseña y la apertura de la sesión:
+
+```text
+2026-12-28T03:09:52+0000 wazuh sshd-session[79271]: Accepted password for wazuh-user from 192.168.56.102 port 51494 ssh2
+2026-12-28T03:09:52+0000 wazuh sshd-session[79271]: pam_unix(sshd:session): session opened for user wazuh-user(uid=1000) by (uid=0)
+```
+
+Ambas líneas comparten la hora y el PID `79271`. En el mensaje `Accepted
+password` también aparecen el origen, la cuenta y el puerto de la conexión.
+
+### 2. Intento fallido controlado
+
+Desde Kali inicié otra conexión y limité el cliente a una solicitud de
+contraseña:
+
+```bash
+ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 wazuh-user@192.168.56.101
+```
+
+Introduje una contraseña incorrecta una vez. El servidor registró el rechazo:
+
+```text
+2026-12-28T03:22:56+0000 wazuh sshd-session[82926]: Failed password for wazuh-user from 192.168.56.102 port 57334 ssh2
+```
+
+En **Dev Tools**, busqué los eventos del agente `001` en la franja horaria
+correspondiente. Comparé `event.original` con la línea del journal y verifiqué
+los campos extraídos por Wazuh.
+
+![Evento SSH fallido normalizado en Wazuh: acción authentication-failure, cuenta wazuh-user y origen 192.168.56.102](08-ssh-fallo-normalizado.png)
+
+### 3. Correspondencia entre evento normalizado y hallazgo
+
+Para seguir cada autenticación desde su evento normalizado hasta su hallazgo,
+consulté el mismo `wazuh.event.id` en el índice de hallazgos. Esta es la
+consulta utilizada para el acceso exitoso:
+
+```http
+GET /wazuh-findings-v5-*/_search
+{
+  "query": {
+    "term": {
+      "wazuh.event.id": "81078da8-9911-4dcb-8e8a-81a846d65162"
+    }
+  }
+}
+```
+
+| Evidencia | Acceso legítimo | Rechazo de contraseña |
+|---|---|---|
+| Hora del evento | `03:09:52 UTC` | `03:22:56 UTC` |
+| Cuenta y origen | `wazuh-user` desde `192.168.56.102` | `wazuh-user` desde `192.168.56.102` |
+| PID / puerto de origen | `79271` / `51494` | `82926` / `57334` |
+| `event.action` | `logged-in` | `authentication-failure` |
+| `event.outcome` | `success` | `failure` |
+| Título del hallazgo | `Successful user authentication - wazuh-user` | `Failed authentication attempt - wazuh-user` |
+| `wazuh.event.id` | `81078da8-9911-4dcb-8e8a-81a846d65162` | `e5518aff-f148-4a5e-bcda-fc2acc93b1ed` |
+
+**Resultado.** Verifiqué que el índice de hallazgos contiene los dos tipos
+de señal necesarios para la correlación. Elegí ese índice como fuente del
+monitor para evitar sumar el evento normalizado y su hallazgo como dos
+autenticaciones independientes.
+
+## Prueba 09 — Diseño y validación del monitor de correlación SSH
+
+**Objetivo.** Detectar cinco o más fallos SSH consecutivos seguidos de un
+acceso exitoso dentro de diez minutos. Esta versión vigila una combinación
+concreta: servidor `001`, origen `192.168.56.102` y cuenta `wazuh-user`.
+
+### 1. Determinación de qué cuenta como un intento
+
+Consulté los hallazgos del servidor para la cuenta y el origen de la prueba.
+Esperaba encontrar un rechazo de contraseña. La búsqueda amplia por
+`event.action: authentication-failure` devolvió **cuatro hallazgos**
+asociados al PID `82926`:
+
+| Hora UTC | Registro | Etapa observada |
+|---|---|---|
+| `03:22:54.000` | `pam_unix(sshd:auth): authentication failure` | PAM registró el fallo de autenticación. |
+| `03:22:54.573` | `type=USER_AUTH` | Auditoría registró el resultado fallido de la operación PAM. |
+| `03:22:56.000` | `Failed password for wazuh-user … port 57334 ssh2` | SSH registró explícitamente el rechazo de la contraseña. |
+| `03:22:57.554` | `type=USER_LOGIN` | Auditoría registró el intento de inicio de sesión fallido. |
+
+Los cuatro tenían el mismo título de regla e identificadores de evento
+distintos. Contarlos por título o por ID habría convertido un único intento
+controlado en cuatro fallos para el monitor.
+
+**Criterio elegido.** En esta muestra, el mensaje explícito de rechazo fue
+el único de los cuatro que contenía `source.port`. El mensaje `Accepted
+password` de la prueba legítima también incluía este campo. Incorporé al
+filtro la presencia de `source.port` y el proceso `sshd-session`.
+El número de puerto puede cambiar entre conexiones.
+
+### 2. Validación del filtro sobre datos históricos
+
+En Dev Tools apliqué el filtro al intervalo que contenía ambos accesos:
+
+```http
+GET /wazuh-findings-v5-system-activity/_search
+{
+  "size": 20,
+  "_source": [
+    "event.start", "event.action", "event.original",
+    "source.port", "wazuh.event.id"
+  ],
+  "query": {
+    "bool": {
+      "filter": [
+        { "term": { "wazuh.agent.id": "001" } },
+        { "term": { "source.ip": "192.168.56.102" } },
+        { "term": { "user.name": "wazuh-user" } },
+        { "term": { "process.name": "sshd-session" } },
+        { "terms": { "event.action": ["authentication-failure", "logged-in"] } },
+        { "exists": { "field": "source.port" } },
+        { "range": { "event.start": {
+          "gte": "2026-12-28T03:09:00Z",
+          "lt": "2026-12-28T03:24:00Z"
+        } } }
+      ]
+    }
+  },
+  "sort": [{ "event.start": "asc" }]
+}
+```
+
+**Resultado:** `hits.total.value: 2`. Revisé `event.original` en los dos
+documentos: uno correspondía al acceso legítimo de las `03:09:52` y el
+otro al rechazo de las `03:22:56`. Para esta muestra, el filtro conservó
+una señal por intento observado.
+
+El éxito ocurrió **antes** del fallo y ambos estaban separados por
+13 minutos y 4 segundos. Por orden, cantidad y tiempo, este par queda
+fuera de la secuencia definida para la alerta.
+
+### 3. Configuración del monitor
+
+Creé un monitor de consulta con la siguiente configuración:
+
+| Parámetro | Valor |
+|---|---|
+| Nombre | `LAB - SSH - cinco fallos seguidos de acceso exitoso` |
+| Tipo | `Per query monitor` |
+| Índice | `wazuh-findings-v5-system-activity` |
+| Frecuencia | Cada minuto |
+| Ventana de búsqueda | Últimos diez minutos según `event.start` |
+| Orden | Cronológico ascendente |
+| Alcance | Agente `001`, origen `192.168.56.102`, cuenta `wazuh-user` |
+| Límite por ejecución | 200 documentos |
+
+![Configuración del monitor de correlación SSH en Wazuh](09-monitor-ssh-configuracion.png)
+
+<details>
+<summary>Ver consulta del monitor</summary>
+
+```json
+{
+  "size": 200,
+  "_source": ["event.start", "event.action", "wazuh.event.id"],
+  "query": {
+    "bool": {
+      "filter": [
+        { "term": { "wazuh.agent.id": "001" } },
+        { "term": { "source.ip": "192.168.56.102" } },
+        { "term": { "user.name": "wazuh-user" } },
+        { "term": { "process.name": "sshd-session" } },
+        { "terms": { "event.action": ["authentication-failure", "logged-in"] } },
+        { "exists": { "field": "source.port" } },
+        { "range": { "event.start": { "gte": "now-10m", "lte": "now" } } }
+      ]
+    }
+  },
+  "sort": [{ "event.start": "asc" }]
+}
+```
+
+</details>
+
+<details>
+<summary>Ver condición del disparador en Painless</summary>
+
+```painless
+int fallosConsecutivos = 0;
+def vistos = new HashSet();
+
+for (def doc : ctx.results[0].hits.hits) {
+    def evento = doc._source;
+    def id = evento.wazuh.event.id;
+
+    if (!vistos.add(id)) {
+        continue;
+    }
+
+    def accion = evento.event.action;
+    if (accion == 'authentication-failure') {
+        fallosConsecutivos++;
+    } else if (accion == 'logged-in') {
+        if (fallosConsecutivos >= 5) {
+            return true;
+        }
+        fallosConsecutivos = 0;
+    }
+}
+
+return false;
+```
+
+</details>
+
+El disparador recorre los eventos en orden temporal. Cada fallo incrementa
+el contador. Un éxito tras menos de cinco fallos reinicia la secuencia;
+un éxito tras cinco o más devuelve `true`. El conjunto `vistos` evita
+procesar dos veces un mismo ID dentro de la ejecución.
+
+**Resultado de la vista previa:** `false`. La consulta utilizaba una
+ventana móvil y no registré qué documentos entraron en esa ejecución.
+Para verificar el límite del disparador preparé dos secuencias de
+resultado conocido.
+
+### 4. Prueba sintética del umbral
+
+En Dev Tools utilicé `POST /_scripts/painless/_execute` para evaluar la
+lógica del contador con entradas sintéticas. Cada entrada tenía un ID
+distinto y una acción. Conservé el orden y el éxito final; entre las dos
+pruebas únicamente añadí un quinto fallo inmediatamente antes del éxito.
+
+| Caso | Secuencia en orden temporal | Esperado | Observado |
+|---|---|---|---|
+| Control | 4 × `authentication-failure` → `logged-in` | `false` | `false` |
+| Positivo | 5 × `authentication-failure` → `logged-in` | `true` | `true` |
+
+![Prueba de control del umbral: cuatro fallos seguidos de un éxito devolvieron false](09-umbral-cuatro-fallos.png)
+
+![Prueba positiva del umbral: cinco fallos seguidos de un éxito devolvieron true](09-umbral-cinco-fallos.png)
+
+### 5. Resultados y alcance de la segunda etapa
+
+| Verificación | Estado |
+|---|---|
+| Trazabilidad de un acceso SSH legítimo y un rechazo desde el journal hasta los hallazgos | Verificada en el laboratorio |
+| Reducción de cuatro hallazgos de fallo a una señal para el intento controlado | Verificada sobre la muestra histórica |
+| Creación del monitor y evaluación de su condición en vista previa | Monitor creado; vista previa `false` |
+| Comportamiento del umbral con cuatro y cinco fallos seguidos de éxito | Verificado con datos sintéticos |
+| Generación de una alerta por la ejecución programada del monitor ante una secuencia positiva | Pendiente |
+| Recepción de esa alerta en Discord | Pendiente |
+
+**Conclusión.** La decisión principal fue definir qué cuenta como un
+intento antes de elegir el umbral. Con los datos observados, contar todos
+los hallazgos de fallo habría sobreestimado la actividad de autenticación.
+El filtro refinado y el disparador quedaron validados por separado:
+el primero sobre telemetría real de Kali y Wazuh; el segundo con dos
+secuencias sintéticas que comprobaron el límite de activación.
