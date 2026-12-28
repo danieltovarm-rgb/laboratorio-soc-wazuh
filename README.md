@@ -931,20 +931,395 @@ pruebas únicamente añadí un quinto fallo inmediatamente antes del éxito.
 
 ![Prueba positiva del umbral: cinco fallos seguidos de un éxito devolvieron true](09-umbral-cinco-fallos.png)
 
-### 5. Resultados y alcance de la segunda etapa
+### 5. Resultados de la validación del monitor
 
 | Verificación | Estado |
 |---|---|
-| Trazabilidad de un acceso SSH legítimo y un rechazo desde el journal hasta los hallazgos | Verificada en el laboratorio |
+| Trazabilidad de un acceso SSH legítimo y un rechazo desde el journal hasta los hallazgos | Verificada |
 | Reducción de cuatro hallazgos de fallo a una señal para el intento controlado | Verificada sobre la muestra histórica |
-| Creación del monitor y evaluación de su condición en vista previa | Monitor creado; vista previa `false` |
-| Comportamiento del umbral con cuatro y cinco fallos seguidos de éxito | Verificado con datos sintéticos |
-| Generación de una alerta por la ejecución programada del monitor ante una secuencia positiva | Pendiente |
-| Recepción de esa alerta en Discord | Pendiente |
+| Creación del monitor y evaluación de su condición en vista previa | Verificada |
+| Comportamiento del umbral con cuatro fallos seguidos de éxito | Control negativo satisfactorio |
+| Comportamiento del umbral con cinco fallos seguidos de éxito | Control positivo satisfactorio |
+| Generación automática de alertas mediante la ejecución programada del monitor | Por validar en la Prueba 10 |
+| Envío de notificaciones a un canal externo | Por implementar en la Prueba 10 |
 
-**Conclusión.** La decisión principal fue definir qué cuenta como un
-intento antes de elegir el umbral. Con los datos observados, contar todos
-los hallazgos de fallo habría sobreestimado la actividad de autenticación.
-El filtro refinado y el disparador quedaron validados por separado:
-el primero sobre telemetría real de Kali y Wazuh; el segundo con dos
-secuencias sintéticas que comprobaron el límite de activación.
+**Interpretación.** La decisión principal fue definir qué constituye un intento de autenticación antes de establecer el umbral de detección. Contabilizar indiscriminadamente todos los hallazgos habría sobreestimado el número de intentos fallidos debido a la existencia de múltiples registros asociados a una misma autenticación.
+
+Validé el filtro sobre telemetría real y comprobé la lógica del disparador mediante secuencias sintéticas, diferenciando correctamente los escenarios que deben activar una alerta de aquellos que no cumplen la condición establecida.
+
+Con el monitor configurado y su lógica de correlación validada, el siguiente paso consiste en integrar un canal externo de notificaciones y comprobar el funcionamiento de extremo a extremo mediante una simulación controlada de actividad SSH real. Esta validación se desarrolla en la Prueba 10.
+
+## Prueba 10 — Correlación de autenticaciones SSH y notificación automática a Discord
+
+**Objetivo.** Validar el recorrido desde una secuencia de autenticaciones SSH hasta una notificación externa automática. Utilicé el monitor de la Prueba 09 para identificar cinco o más fallos consecutivos seguidos de un acceso exitoso dentro de una ventana de diez minutos. Separé la validación del mecanismo de alerta con datos sintéticos de la prueba con actividad real.
+
+### 1. Arquitectura y alcance
+
+| Elemento | Configuración |
+|---|---|
+| Origen de la simulación | Kali, `192.168.56.102` |
+| Destino SSH | Wazuh, `192.168.56.101`, TCP 22 |
+| Agente que observa la autenticación | `001` (`wazuh`) |
+| Cuenta de laboratorio | `wazuh-user` |
+| Fuente de registros | Journal de systemd, servicio `sshd` |
+| Índice de hallazgos | `wazuh-findings-v5-system-activity` |
+| Correlación | OpenSearch Alerting, monitor de nivel de consulta |
+| Frecuencia | Cada minuto |
+| Ventana | Diez minutos |
+| Canal externo | Discord, webhook HTTPS |
+| Severidad del trigger | `1` |
+| Limitación de frecuencia de la acción | Diez minutos |
+
+```mermaid
+flowchart LR
+    K[Kali: cliente SSH] --> S[Servidor SSH de Wazuh]
+    S --> J[Journal de systemd]
+    J --> A[Agente 001]
+    A --> M[Wazuh Manager]
+    M --> I[Hallazgos indexados]
+    I --> C[Monitor de correlación]
+    C --> D[Webhook Discord]
+    C --> W[Alerta en Dashboard]
+```
+
+La autenticación se registra en el servidor de destino, no en el agente Kali. La prueba se realizó exclusivamente contra una cuenta y máquinas virtuales bajo mi control. El patrón representa un posible intento de adivinación de credenciales seguido de acceso (MITRE ATT&CK T1110); no demuestra por sí mismo una intrusión ni el uso de credenciales robadas.
+
+### 2. Conectividad externa sin perder la red privada
+
+El servidor inicialmente disponía de una red privada host-only. La resolución de nombres hacia Discord falló, por lo que añadí una interfaz NAT en VirtualBox y conservé la interfaz privada del laboratorio.
+
+Comprobé las interfaces, la ruta por defecto y la conectividad HTTPS:
+
+```bash
+ip -br addr
+ip route
+curl -sS -o /dev/null -w 'Discord HTTPS: %{http_code}\n' https://discord.com/api/gateway
+```
+
+| Interfaz / comprobación | Resultado observado |
+|---|---|
+| `eth0` (NAT) | `10.0.3.15/24` |
+| `eth1` (host-only) | `192.168.56.101/24` |
+| Ruta por defecto | `via 10.0.3.2 dev eth0` |
+| Discord HTTPS | `200` |
+
+La interfaz NAT permitió la comunicación saliente con Discord sin sustituir la red privada utilizada por Kali y el dashboard. La respuesta HTTP verificó conectividad con la API pública, no todavía la entrega mediante el webhook.
+
+### 3. Configuración del canal y la acción
+
+Creé un canal privado de texto `soc-alertas` en Discord y un webhook denominado `Wazuh SOC Lab`. En el dashboard, desde **Explore → Notifications → Channels**, configuré un canal de tipo Custom webhook:
+
+| Parámetro | Valor |
+|---|---|
+| Nombre | `discord-soc-lab` |
+| Método | `POST` |
+| Content-Type | `application/json` |
+| URL | URL privada del webhook de Discord (omitida) |
+
+Asocié el canal al trigger `Cinco fallos SSH consecutivos seguidos de éxito` del monitor `LAB - SSH - cinco fallos seguidos de acceso exitoso`. Configuré la acción `Notificación a Discord` y una limitación de frecuencia de diez minutos para reducir mensajes repetidos mientras una misma secuencia permanece dentro de la ventana de búsqueda.
+
+El cuerpo de la solicitud fue:
+
+```json
+{
+  "content": "**Alerta SSH del laboratorio**\nMonitor: {{ctx.monitor.name}}\nCondición: cinco o más fallos consecutivos seguidos de un acceso exitoso en diez minutos.\nOrigen: 192.168.56.102 (Kali)\nDestino: 192.168.56.101 (agente 001)\nCuenta: wazuh-user\nFin de la ventana evaluada: {{ctx.periodEnd}}",
+  "allowed_mentions": {"parse": []}
+}
+```
+
+Los valores de origen, destino y cuenta son constantes de este monitor de laboratorio. `ctx.periodEnd` representa el final del intervalo de evaluación, no necesariamente la hora exacta del acceso. Deshabilité las menciones automáticas en el mensaje. La URL del webhook contiene un secreto y no debe publicarse en GitHub ni aparecer en capturas.
+
+![Configuración de la acción Discord y limitación de frecuencia](10-monitor-ssh-accion-discord.png)
+
+### 4. Consulta y lógica de correlación
+
+La consulta del monitor utiliza los siguientes filtros. Esta versión corresponde al índice real; durante la validación sintética añadí temporalmente un segundo índice.
+
+```http
+GET /wazuh-findings-v5-system-activity/_search
+{
+  "size": 200,
+  "query": {
+    "bool": {
+      "filter": [
+        {"term": {"wazuh.agent.id": "001"}},
+        {"term": {"source.ip": "192.168.56.102"}},
+        {"term": {"user.name": "wazuh-user"}},
+        {"term": {"process.name": "sshd-session"}},
+        {"terms": {"event.action": ["authentication-failure", "logged-in"]}},
+        {"exists": {"field": "source.port"}},
+        {"range": {"event.start": {"gte": "now-10m", "lte": "now"}}}
+      ]
+    }
+  },
+  "_source": ["event.start", "event.action", "wazuh.event.id"],
+  "sort": [{"event.start": "asc"}]
+}
+```
+
+El trigger evalúa los resultados mediante Painless:
+
+```java
+int fallosConsecutivos = 0;
+def vistos = new HashSet();
+for (def doc : ctx.results[0].hits.hits) {
+    def evento = doc._source;
+    def id = evento.wazuh.event.id;
+    if (!vistos.add(id)) { continue; }
+    def accion = evento.event.action;
+    if (accion == 'authentication-failure') { fallosConsecutivos++; }
+    else if (accion == 'logged-in') {
+        if (fallosConsecutivos >= 5) { return true; }
+        fallosConsecutivos = 0;
+    }
+}
+return false;
+```
+
+El orden cronológico permite contar fallos hasta encontrar un acceso exitoso. Un éxito con menos de cinco fallos reinicia el contador. El conjunto `vistos` evita contar dos veces el mismo identificador de evento. El filtro `source.port` reduce la inclusión de registros auxiliares de PAM y auditoría observados en la Prueba 08, pero no garantiza una deduplicación universal de intentos físicos con identificadores diferentes.
+
+### 5. Validación sintética de extremo a extremo
+
+Antes de generar actividad SSH adicional, aislé la prueba de la acción externa en un índice temporal. Esto permitió comprobar la consulta, el trigger y el envío a Discord sin depender de la recolección del journal.
+
+En Dev Tools creé el índice:
+
+```http
+PUT /lab-soc-ssh-prueba-10
+{
+  "mappings": {
+    "properties": {
+      "event": {"properties": {
+        "start": {"type": "date"},
+        "action": {"type": "keyword"}
+      }},
+      "wazuh": {"properties": {
+        "agent": {"properties": {"id": {"type": "keyword"}}},
+        "event": {"properties": {"id": {"type": "keyword"}}}
+      }},
+      "source": {"properties": {
+        "ip": {"type": "ip"},
+        "port": {"type": "integer"}
+      }},
+      "user": {"properties": {"name": {"type": "keyword"}}},
+      "process": {"properties": {"name": {"type": "keyword"}}}
+    }
+  }
+}
+```
+
+Añadí `lab-soc-ssh-prueba-10` a los índices consultados por el monitor. Generé seis documentos con identificadores únicos y fechas relativas a la hora UTC actual. El siguiente script reproduce la estructura utilizada:
+
+```python
+from datetime import datetime, timedelta, timezone
+import json
+
+ahora = datetime.now(timezone.utc)
+acciones = ["authentication-failure"] * 5 + ["logged-in"]
+for i, accion in enumerate(acciones):
+    fecha = ahora - timedelta(seconds=60 - 10 * i)
+    print(json.dumps({"index": {}}))
+    print(json.dumps({
+        "event": {"start": fecha.isoformat(), "action": accion},
+        "wazuh": {
+            "agent": {"id": "001"},
+            "event": {"id": f"soc-010-{ahora.timestamp()}-{i+1}"}
+        },
+        "source": {"ip": "192.168.56.102", "port": 55000 + i},
+        "user": {"name": "wazuh-user"},
+        "process": {"name": "sshd-session"}
+    }))
+```
+
+Copié las doce líneas NDJSON generadas debajo de la solicitud siguiente en Dev Tools, conservando el salto de línea final:
+
+```http
+POST /lab-soc-ssh-prueba-10/_bulk?refresh=true
+```
+
+La secuencia contiene cinco fallos y un éxito posterior, separados por diez segundos. No corresponde a conexiones SSH reales.
+
+![Secuencia sintética de cinco fallos y un acceso exitoso](10-secuencia-ssh-sintetica.png)
+
+El monitor generó una alerta y recibí la notificación en Discord aproximadamente a las 23:30 del 27 de diciembre de 2026 (Lima). El mensaje indicó `2026-12-28T04:29:58.074Z` como fin de la ventana evaluada.
+
+![Alerta del monitor durante la validación sintética](10-alerta-ssh-wazuh.png)
+
+![Notificación de Discord durante la validación sintética](10-alerta-ssh-discord.png)
+
+**Resultado.** La prueba confirmó el funcionamiento de la correlación programada y de la entrega mediante webhook con documentos compatibles. Después retiré el índice sintético de la configuración del monitor, dejando únicamente el índice real de hallazgos. No eliminé el índice de prueba. Esta separación evita que los documentos artificiales activen el monitor durante la validación real.
+
+### 6. Simulación SSH con telemetría real
+
+En el servidor Wazuh mantuve abierta la monitorización del servicio SSH:
+
+```bash
+sudo journalctl -n 0 -f -u sshd -o short-iso | grep --line-buffered -E 'Failed password|Accepted password'
+```
+
+Desde Kali ejecuté el siguiente comando para realizar un intento manual por conexión:
+
+```bash
+ssh -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1 wazuh-user@192.168.56.101
+```
+
+Introduje una contraseña incorrecta en cinco conexiones y la contraseña correcta en una sexta conexión. La secuencia debe completarse dentro de la ventana de diez minutos, dejando margen para la ejecución del monitor. No utilicé herramientas de ataque automatizado ni diccionarios de contraseñas.
+
+Durante una ejecución intermedia confirmé cinco fallos reales en el journal:
+
+| Hora UTC (28/12/2026) | PID | Puerto de origen |
+|---|---:|---:|
+| 04:59:38 | 6831 | 41246 |
+| 04:59:44 | 6834 | 49172 |
+| 04:59:50 | 6837 | 52072 |
+| 04:59:56 | 6960 | 52078 |
+| 05:00:03 | 6968 | 53050 |
+
+Los cinco registros indicaron `Failed password for wazuh-user from 192.168.56.102`. Sin embargo, el índice de hallazgos no devolvió coincidencias para esa ejecución y no recibí la notificación esperada al introducir la contraseña correcta. Esta ejecución intermedia no se contabilizó como una validación exitosa.
+
+### 7. Incidencia operativa y recuperación del flujo de eventos
+
+Durante la prueba el servidor se reinició. La ausencia de hallazgos motivó una revisión del estado de los servicios, recursos e indexación. No modifiqué la lógica del monitor ni el webhook para compensar la ausencia de telemetría.
+
+```bash
+sudo systemctl list-units --type=service --all | grep -Ei 'wazuh|filebeat|opensearch'
+sudo systemctl --failed
+free -h
+df -h
+sudo journalctl --list-boots
+uptime -s
+sudo tail -n 100 /var/ossec/logs/ossec.log
+sudo journalctl -u wazuh-manager -b -p warning --no-pager | tail -n 50
+sudo journalctl -u wazuh-agent -b -n 60 --no-pager
+```
+
+Los cuatro servicios principales figuraban activos, no había unidades fallidas, la memoria disponible era de 3.1 GiB y el disco raíz estaba ocupado al 35 %. Esto descartó una detención visible de los servicios o un disco lleno en el momento de la comprobación, pero no una falla interna.
+
+El índice de eventos crudos utiliza `@timestamp`, no `event.start`. Verifiqué su mapping y consulté todos los agentes desde el reinicio:
+
+```http
+GET /wazuh-events-raw-v5/_mapping
+```
+
+```http
+GET /wazuh-events-raw-v5/_search
+{
+  "size": 0,
+  "query": {"range": {"@timestamp": {"gte": "2026-12-28T04:48:03Z"}}},
+  "aggs": {"eventos_por_agente": {"terms": {"field": "wazuh.agent.id", "size": 10}}}
+}
+```
+
+La consulta devolvió cero documentos y ningún agente en la agregación. El campo `event.original` del índice crudo no estaba indexado, por lo que no era adecuado buscarlo directamente mediante una consulta convencional por contenido.
+
+Restablecí la configuración `index_raw_events` mediante `PUT /_plugins/_setup/settings` con `{"engine":{"index_raw_events":true}}`. El servidor respondió HTTP 200, pero el conteo permaneció en 5278 documentos. Esto no permitió establecer que la configuración hubiese sido la causa.
+
+| Hora UTC | Observación |
+|---|---|
+| 04:47:25 | Último documento crudo antes de la interrupción |
+| 04:48:03 | Inicio del nuevo arranque del servidor |
+| 04:49:18 | El agente informó que no podía conectar a `127.0.0.1:1517` |
+| 04:49:49 | El agente informó recuperación de conectividad |
+| 04:49:52 | Error de lectura de `queue/logcollector/file_status.json`; el recolector informó posteriormente que completó su arranque |
+
+Apliqué una recuperación controlada, deteniendo primero el agente local y reiniciando el Manager:
+
+```bash
+sudo systemctl stop wazuh-agent
+sudo systemctl restart wazuh-manager
+sleep 30
+sudo systemctl start wazuh-agent
+logger -t SOC-DIAG "SOC-RECOVERY-TEST"
+```
+
+Comprobé posteriormente el índice:
+
+```http
+GET /wazuh-events-raw-v5/_search
+{
+  "size": 5,
+  "sort": [{"@timestamp": "desc"}]
+}
+```
+
+| Indicador | Antes de la recuperación | Después |
+|---|---:|---:|
+| Documentos crudos | 5278 | 5622 |
+| Último documento UTC | 04:47:25 | 05:18:25 |
+| Diferencia de documentos | — | +344 |
+
+Los nuevos documentos incluían registros de Rootcheck y Syscollector del agente `001`. Esto confirmó la recuperación de la indexación general, aunque todavía era necesario validar específicamente la recolección SSH. No establecí la causa raíz del fallo ni verifiqué que todos los eventos del intervalo perdido se recuperaran. Los mensajes de arranque son pistas, no una demostración causal.
+
+### 8. Validación final con actividad real
+
+Tras recuperar la indexación repetí la secuencia manual SSH. Para investigar los hallazgos sin excluir registros por los filtros específicos del monitor, utilicé esta consulta en Dev Tools:
+
+```http
+GET /wazuh-findings-v5-system-activity/_search
+{
+  "size": 100,
+  "track_total_hits": true,
+  "query": {"bool": {"filter": [
+    {"term": {"wazuh.agent.id": "001"}},
+    {"term": {"event.action": "authentication-failure"}},
+    {"range": {"event.start": {"gte": "now-30m"}}}
+  ]}},
+  "_source": ["event.start", "event.action", "event.original", "source.ip", "source.port", "user.name", "process.name", "wazuh.event.id"],
+  "sort": [{"event.start": "desc"}]
+}
+```
+
+Esta consulta es diagnóstica y no modifica el monitor. Finalmente recibí una nueva notificación de Discord durante la prueba real y guardé las evidencias del journal, el dashboard y el canal externo.
+
+![Secuencia real de autenticaciones SSH en el journal](10-ssh-real-secuencia.png)
+
+![Alerta del monitor durante la prueba real](10-ssh-real-alerta-wazuh.png)
+
+![Notificación de Discord durante la prueba real](10-ssh-real-alerta-discord.png)
+
+La recepción de la notificación fue observada. Para atribuir inequívocamente una alerta a una secuencia concreta, se deben contrastar las marcas temporales de las tres evidencias, la IP, la cuenta y el intervalo del monitor. No transcribo una hora final ni identificadores que no quedaron registrados en el texto de esta prueba.
+
+### 9. Resultados y criterios de aceptación
+
+| Validación | Resultado |
+|---|---|
+| Conectividad HTTPS con Discord | HTTP 200 |
+| Correlación sintética | Alerta generada |
+| Entrega externa sintética | Notificación recibida |
+| Separación de datos artificiales | Índice sintético retirado del monitor |
+| Generación de fallos SSH reales | Confirmada en journal |
+| Recuperación de indexación tras reinicio | Confirmada por nuevos documentos |
+| Entrega externa durante la prueba real | Notificación recibida; correlación temporal exacta verificable en las capturas |
+| Causa raíz de la interrupción | No determinada |
+
+**Conclusión de la Prueba 10.** Implementé un canal de notificación automática que amplía la detección local del SIEM. La validación sintética confirmó la lógica y la integración externa; la ejecución real permitió observar una notificación después de recuperar el flujo de eventos. El incidente de indexación evidenció que un servicio activo no garantiza la disponibilidad efectiva de la telemetría.
+
+## Conclusiones generales del proyecto
+
+Desplegué un laboratorio SOC virtualizado con Wazuh 5.0.0, integré un endpoint Kali Linux y desarrollé un recorrido progresivo desde la generación de registros hasta la detección, el triaje y la notificación automática. El proyecto no se limitó a instalar un SIEM: incluyó comprobaciones de conectividad, análisis de datos, controles positivos y negativos, correlación temporal y recuperación operativa.
+
+| Prueba | Competencia demostrada |
+|---|---|
+| 01 | Generación y consulta de registros locales con `logger` y `journalctl` |
+| 02 | Despliegue y acceso al dashboard |
+| 03 | Registro y verificación de un agente remoto |
+| 04 | Seguimiento de telemetría y diagnóstico de indexación |
+| 05 | Diseño y validación de una regla personalizada |
+| 06 | Detección automática con actividad real |
+| 07 | Triaje basado en evidencia y decisión de no escalar |
+| 08 | Análisis de autenticaciones SSH exitosas y fallidas |
+| 09 | Correlación de eventos mediante OpenSearch y Painless |
+| 10 | Integración de alertas externas, validación y recuperación del flujo de eventos |
+
+### Aprendizajes técnicos
+
+- **Visibilidad:** un registro local, un evento crudo, un evento normalizado y un hallazgo son etapas distintas. La ausencia de resultados en una consulta no demuestra por sí sola que la actividad no ocurrió.
+- **Ingeniería de detección:** la selección de campos, el orden temporal y los controles negativos son esenciales para evitar reglas que reaccionen ante cualquier actividad relacionada.
+- **Triaje:** un hallazgo de actividad privilegiada puede corresponder a una tarea legítima. La decisión requiere contexto del endpoint, usuario, horario y comando.
+- **Correlación:** combinar fallos y éxitos permite identificar un patrón más informativo que un intento fallido aislado. El patrón sigue siendo una señal para investigar, no una confirmación de compromiso.
+- **Operación del SIEM:** el estado de los procesos debe complementarse con comprobaciones de frescura de los datos. La recuperación del flujo de eventos es parte de la disponibilidad de la detección.
+- **Automatización:** la notificación externa reduce la necesidad de consultar continuamente el dashboard, pero no reemplaza la investigación del analista ni un sistema formal de gestión de incidentes.
+
+**Cierre.** El resultado es una prueba de concepto funcional de monitoreo y detección de seguridad, con evidencias reproducibles y una integración externa de alertas. El valor principal del proyecto reside en conectar la telemetría con decisiones de análisis y mecanismos de notificación, reconociendo los límites de cada validación y la importancia de mantener disponible el flujo de datos.
+
+
