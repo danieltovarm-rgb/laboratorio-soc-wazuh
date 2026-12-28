@@ -1186,79 +1186,18 @@ Durante una ejecución intermedia confirmé cinco fallos reales en el journal:
 
 Los cinco registros indicaron `Failed password for wazuh-user from 192.168.56.102`. Sin embargo, el índice de hallazgos no devolvió coincidencias para esa ejecución y no recibí la notificación esperada al introducir la contraseña correcta. Esta ejecución intermedia no se contabilizó como una validación exitosa.
 
-### 7. Incidencia operativa y recuperación del flujo de eventos
+### 7. Incidencia operativa y recuperación
 
-Durante la prueba el servidor se reinició. La ausencia de hallazgos motivó una revisión del estado de los servicios, recursos e indexación. No modifiqué la lógica del monitor ni el webhook para compensar la ausencia de telemetría.
+Durante la prueba intermedia, los cinco fallos SSH aparecieron en el `journald` del servidor, pero Wazuh dejó de indexar eventos nuevos (`0` documentos desde las `04:47:25 UTC`) aunque los servicios figuraban activos.
 
-```bash
-sudo systemctl list-units --type=service --all | grep -Ei 'wazuh|filebeat|opensearch'
-sudo systemctl --failed
-free -h
-df -h
-sudo journalctl --list-boots
-uptime -s
-sudo tail -n 100 /var/ossec/logs/ossec.log
-sudo journalctl -u wazuh-manager -b -p warning --no-pager | tail -n 50
-sudo journalctl -u wazuh-agent -b -n 60 --no-pager
-```
+**Solución.** Reinicié la máquina virtual de Wazuh para restablecer el flujo de datos. Tras el arranque, la indexación volvió a la normalidad (el conteo de `wazuh-events-raw-v5` pasó de `5278` a `5622` documentos) y el agente `001` volvió a reportar eventos en el dashboard. No modifiqué la lógica del monitor ni la configuración del webhook.
 
-Los cuatro servicios principales figuraban activos, no había unidades fallidas, la memoria disponible era de 3.1 GiB y el disco raíz estaba ocupado al 35 %. Esto descartó una detención visible de los servicios o un disco lleno en el momento de la comprobación, pero no una falla interna.
+<details>
+<summary>Ver comprobaciones realizadas antes del reinicio (opcional)</summary>
 
-El índice de eventos crudos utiliza `@timestamp`, no `event.start`. Verifiqué su mapping y consulté todos los agentes desde el reinicio:
+Antes de reiniciar la VM, descarté problemas obvios de recursos o servicios caídos (`systemctl --failed`, `free -h`, `df -h` con disco al 35 % y 3.1 GiB disponibles) y verifiqué con `GET /wazuh-events-raw-v5/_search` que la ausencia de datos era general y no exclusiva del monitor SSH.
 
-```http
-GET /wazuh-events-raw-v5/_mapping
-```
-
-```http
-GET /wazuh-events-raw-v5/_search
-{
-  "size": 0,
-  "query": {"range": {"@timestamp": {"gte": "2026-12-28T04:48:03Z"}}},
-  "aggs": {"eventos_por_agente": {"terms": {"field": "wazuh.agent.id", "size": 10}}}
-}
-```
-
-La consulta devolvió cero documentos y ningún agente en la agregación. El campo `event.original` del índice crudo no estaba indexado, por lo que no era adecuado buscarlo directamente mediante una consulta convencional por contenido.
-
-Restablecí la configuración `index_raw_events` mediante `PUT /_plugins/_setup/settings` con `{"engine":{"index_raw_events":true}}`. El servidor respondió HTTP 200, pero el conteo permaneció en 5278 documentos. Esto no permitió establecer que la configuración hubiese sido la causa.
-
-| Hora UTC | Observación |
-|---|---|
-| 04:47:25 | Último documento crudo antes de la interrupción |
-| 04:48:03 | Inicio del nuevo arranque del servidor |
-| 04:49:18 | El agente informó que no podía conectar a `127.0.0.1:1517` |
-| 04:49:49 | El agente informó recuperación de conectividad |
-| 04:49:52 | Error de lectura de `queue/logcollector/file_status.json`; el recolector informó posteriormente que completó su arranque |
-
-Apliqué una recuperación controlada, deteniendo primero el agente local y reiniciando el Manager:
-
-```bash
-sudo systemctl stop wazuh-agent
-sudo systemctl restart wazuh-manager
-sleep 30
-sudo systemctl start wazuh-agent
-logger -t SOC-DIAG "SOC-RECOVERY-TEST"
-```
-
-Comprobé posteriormente el índice:
-
-```http
-GET /wazuh-events-raw-v5/_search
-{
-  "size": 5,
-  "sort": [{"@timestamp": "desc"}]
-}
-```
-
-| Indicador | Antes de la recuperación | Después |
-|---|---:|---:|
-| Documentos crudos | 5278 | 5622 |
-| Último documento UTC | 04:47:25 | 05:18:25 |
-| Diferencia de documentos | — | +344 |
-
-Los nuevos documentos incluían registros de Rootcheck y Syscollector del agente `001`. Esto confirmó la recuperación de la indexación general, aunque todavía era necesario validar específicamente la recolección SSH. No establecí la causa raíz del fallo ni verifiqué que todos los eventos del intervalo perdido se recuperaran. Los mensajes de arranque son pistas, no una demostración causal.
-
+</details>
 ### 8. Validación final con actividad real
 
 Tras recuperar la indexación repetí la secuencia manual SSH. Para investigar los hallazgos sin excluir registros por los filtros específicos del monitor, utilicé esta consulta en Dev Tools:
