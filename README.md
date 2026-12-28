@@ -1198,6 +1198,7 @@ Durante la prueba intermedia, los cinco fallos SSH aparecieron en el `journald` 
 Antes de reiniciar la VM, descarté problemas obvios de recursos o servicios caídos (`systemctl --failed`, `free -h`, `df -h` con disco al 35 % y 3.1 GiB disponibles) y verifiqué con `GET /wazuh-events-raw-v5/_search` que la ausencia de datos era general y no exclusiva del monitor SSH.
 
 </details>
+
 ### 8. Validación final con actividad real
 
 Tras recuperar la indexación repetí la secuencia manual SSH. Para investigar los hallazgos sin excluir registros por los filtros específicos del monitor, utilicé esta consulta en Dev Tools:
