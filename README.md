@@ -1,15 +1,26 @@
-# laboratorio-soc-wazuh
-Laboratorio SOC con Wazuh. Documentación de pruebas de telemetría, detección e investigación de alertas.
+# Laboratorio SOC con Wazuh 5.0: detección y triaje de eventos Linux
 
-# Laboratorio SOC con Wazuh
+Validé la recolección de registros de Kali Linux con una marca controlada (`SOC-004`). Después configuré una regla para distinguir la apertura del cierre de una sesión de `root` por `CRON`. Un cierre posterior generó un hallazgo que vinculé con el proceso `CRON[97844]`. Su hora, usuario y comando coincidían con una tarea de `/etc/cron.d/sysstat`. Clasifiqué la ejecución como actividad esperada y documenté la decisión de no escalarla.
 
-Mi objetivo es seguir un evento desde el equipo que lo genera hasta el SIEM,
-comprobar cuándo produce una alerta y documentar cómo la investigaría.
+| Validación | Resultado | Evidencia |
+|---|---|---|
+| Recepción de telemetría | Recuperé el mensaje exacto bajo el agente `002`. | [Prueba 04](#p04) |
+| Comportamiento de la regla | Un cierre produjo una coincidencia. La apertura del mismo proceso produjo cero. | [Prueba 05](#p05) |
+| Detección en vivo | Identifiqué el PID del journal en el hallazgo de Wazuh. | [Prueba 06](#p06) |
+| Triaje manual | Distinguí la tarea programada de otra que usaba el mismo ejecutable. | [Prueba 07](#p07) |
 
-## Entorno actual
+## Entorno y reproducción
 
-Uso Oracle VirtualBox en Windows 11. Mi primer equipo de laboratorio es una
-máquina virtual Kali Linux con nombre de host `kali`.
+| Componente | Función y configuración observada |
+|---|---|
+| Windows 11 y Oracle VirtualBox | Anfitrión de las máquinas virtuales y acceso al dashboard por HTTPS. |
+| Servidor Wazuh 5.0.0 | Dashboard y componentes centrales en `192.168.56.101`. Agente local `001`. |
+| Kali GNU/Linux 2026.2 | Host `kali`, agente Wazuh 5.0.0 registrado como `kali-lab` (`002`). Interfaz del laboratorio `eth1`: `192.168.56.102/24`. |
+| Tiempo | Horas locales de Lima (UTC−5). La Prueba 06 compara la hora del journal con la del evento en UTC. |
+
+Para reproducir el recorrido, importa la máquina virtual de Wazuh en VirtualBox, conecta las VM a una red privada común y abre el dashboard desde Windows. Registra el agente desde Kali (Prueba 03), comprueba la recolección (04), valida la regla con el par de eventos incluido (05) y activa el detector (06). La prueba en vivo depende de que el endpoint genere sesiones de CRON. La programación concreta de esta VM figura en la Prueba 07.
+
+Adapta las IP, el ID del agente, los identificadores de evento y los intervalos de búsqueda a tu entorno. Los PID y los conteos de documentos son observaciones de esta ejecución. La indexación en bruto se habilitó para comprobar la recepción de las marcas.
 
 ## Prueba 01 — Generación y consulta de un evento local
 
@@ -34,13 +45,8 @@ Dec 27 14:06:29 kali soc-lab[2836]: SOC-001 prueba de telemetria desde Kali
 **Interpretación.** A las 14:06:29, el registro local de `kali` contenía
 mi mensaje `SOC-001` con la etiqueta `soc-lab`. Pude recuperarlo filtrando
 por esa etiqueta. Esta prueba verifica la generación y consulta del evento
-en el equipo de origen. La recepción en el SIEM queda pendiente.
+en el equipo de origen. La recepción en el SIEM se evaluó por separado en la Prueba 04.
 
-## Siguiente prueba
-
-Importar la máquina virtual de Wazuh y acceder al panel desde Windows.
-Después, conectar Kali, generar una nueva marca `SOC-002` y comprobar
-si puedo localizarla desde el SIEM.
 
 ## Prueba 02 — Acceso al dashboard de Wazuh
 
@@ -52,22 +58,41 @@ de administración del laboratorio.
 
 ## Prueba 03 — Registro del agente Kali en Wazuh
 
-Desde Kali (`192.168.56.102`) comprobé que el puerto TCP 1517 del servidor
-Wazuh (`192.168.56.101`) estaba abierto. Registré el agente con un token
-y verifiqué el resultado desde ambos equipos.
+En Kali comprobé el acceso al dashboard y al puerto de registro del agente:
 
-- En Kali, el log del agente registró `Token bootstrap: enrollment succeeded`
-  el 27/12/2026 a las 17:28:55.
-- En el dashboard, `kali-lab` apareció con ID `002`, versión `5.0.0`
-  y estado `active`.
+```bash
+curl -k -sS -o /dev/null -w 'HTTP %{http_code}\n' https://192.168.56.101
+nc -vz -w 3 192.168.56.101 1517
+```
+
+Obtuve `HTTP 302` del dashboard y `1517 (?) open` del servidor. Usé `-k` en el laboratorio para esta comprobación de conectividad. Desde el directorio de descarga instalé el paquete del agente con el token de registro:
+
+```bash
+read -rs TOKEN
+sudo WAZUH_ENROLLMENT_TOKEN="$TOKEN" WAZUH_AGENT_NAME="kali-lab" dpkg -i ./wazuh-agent_5.0.0_amd64.deb
+unset TOKEN
+sudo systemctl daemon-reload
+sudo systemctl enable --now wazuh-agent
+sudo grep -F "enrollment succeeded" /var/ossec/logs/ossec.log
+```
+
+El instalador encontró la misma versión ya instalada, conservó el nombre configurado y aplicó el token. El 27/12/2026 a las 17:28:55, el agente registró `Token bootstrap: enrollment succeeded`. En el dashboard confirmé el nombre `kali-lab`, ID `002`, versión `5.0.0` y estado `active`.
 
 ![Agente kali-lab activo en Wazuh](03-agente-kali-activo.webp)
+
+<a id="p04"></a>
 
 ## Prueba 04 — Seguimiento de un evento de Kali a Wazuh
 
 **Objetivo.** Generar un evento identificable en Kali y comprobar hasta
 dónde puedo seguirlo: registro local, recolección por el agente y recepción
 en el servidor Wazuh.
+
+| Marca | Evidencia obtenida | Resultado |
+|---|---|---|
+| `SOC-002` | Entrada en `journalctl` a las `17:38:55`. La búsqueda en Wazuh devolvió 0 coincidencias y, al consultar la configuración, la indexación en bruto estaba desactivada. | Generación local verificada. Recepción en el servidor sin confirmar. |
+| `SOC-003` | Entrada en `journalctl` a las `17:50:38-05:00`. Wazuh había aceptado el cambio de configuración; la búsqueda por frase devolvió 0 coincidencias. | Generación local verificada. Recepción en el servidor sin confirmar. |
+| `SOC-004` | Documento recuperado en `wazuh-events-raw-v5` mediante el filtro por agente `002`, con la etiqueta y el mensaje exactos en `event.original`. | Recepción e indexación verificadas de extremo a extremo. |
 
 ### 1. Identificación de la fuente de registros
 
@@ -89,8 +114,7 @@ de registros. Este fue el bloque relevante para la prueba:
 
 **Interpretación.** El agente tiene configurada la lectura del journal de
 systemd. Es la misma fuente donde observé `SOC-001` mediante `journalctl`.
-El siguiente paso es generar una marca nueva con el agente activo y
-verificarla primero en el equipo de origen.
+Con el agente activo, generé la marca `SOC-002` y comprobé su presencia en el journal de Kali.
 
 ### 2. Generación y verificación local de SOC-002
 
@@ -117,6 +141,9 @@ sudo grep -i 'journald' /var/ossec/logs/ossec.log | tail -n 10
 La búsqueda no devolvió coincidencias. Hasta este punto confirmé que el
 evento existe en el journal de Kali. Su recepción en Wazuh sigue pendiente
 de verificación.
+
+<details>
+<summary>Diagnóstico de SOC-002 y SOC-003: consultas, cambio de configuración y control positivo</summary>
 
 ### 3. Búsqueda de SOC-002 en Wazuh
 
@@ -292,6 +319,8 @@ GET /wazuh-events-raw-v5/_count
 agente conocido. Los conteos de 26 y 41 corresponden a consultas hechas en
 momentos distintos mientras seguían ingresando registros.
 
+</details>
+
 ### 6. Verificación de extremo a extremo con SOC-004
 
 Con la indexación en bruto ya comprobada en el servidor, generé una nueva
@@ -347,23 +376,17 @@ la etiqueta `soc-lab` y el texto de prueba `SOC-004`. La marca apareció
 en una consulta posterior, cuando el total había pasado de 14 a 18;
 durante la investigación siguieron ingresando eventos.
 
-### 7. Conclusión de la Prueba 04
-
-| Marca | Evidencia obtenida | Resultado |
-|---|---|---|
-| `SOC-002` | Entrada en `journalctl` a las `17:38:55`. La búsqueda en Wazuh devolvió 0 coincidencias y, al consultar la configuración, la indexación en bruto estaba desactivada. | Generación local verificada. Recepción en el servidor sin confirmar. |
-| `SOC-003` | Entrada en `journalctl` a las `17:50:38-05:00`. Wazuh había aceptado el cambio de configuración; la búsqueda por frase devolvió 0 coincidencias. | Generación local verificada. Recepción en el servidor sin confirmar. |
-| `SOC-004` | Documento recuperado en `wazuh-events-raw-v5` mediante el filtro por agente `002`, con la etiqueta y el mensaje exactos en `event.original`. | Recepción e indexación verificadas de extremo a extremo. |
-
 **Objetivo cumplido.** Seguí un mensaje generado con `logger` en Kali
 hasta su consulta en el dashboard de Wazuh. Durante el diagnóstico
 verifiqué por separado la conexión del agente, el funcionamiento del
 índice y el origen del documento. La evidencia decisiva fue recuperar
 mi propia marca `SOC-004` bajo el ID del equipo que la generó.
 
+<a id="p05"></a>
+
 ## Prueba 05 — Diseño de una regla de detección para sesiones de CRON
 
-**Objetivo.** Crear una regla que identifique cuándo `CRON` cierra una sesión de `root` en Kali. Para comprobar su precisión, elegí dos eventos reales: la apertura y el cierre de la misma sesión. La regla debe coincidir únicamente con el cierre.
+**Objetivo.** Crear una regla que identifique cuándo `CRON` cierra una sesión de `root` en Kali. Para validar su comportamiento, elegí dos eventos reales: la apertura y el cierre de la misma sesión. La regla debe coincidir únicamente con el cierre.
 
 ### 1. Del evento en bruto al evento normalizado
 
@@ -400,11 +423,7 @@ GET /wazuh-events-v5-*/_search
 
 ### 2. Interpretación del evento de cierre
 
-El campo `event.original` conservaba la entrada de `journald`:
-
-```text
-Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session closed for user root
-```
+El evento correspondía a un cierre de sesión de CRON. La línea completa utilizada en la prueba aparece en el apartado 5.
 
 Comparé la línea original con los campos que Wazuh extrajo:
 
@@ -449,17 +468,11 @@ GET /wazuh-events-v5-system-activity/_search
 }
 ```
 
-Encontré la apertura asociada al mismo proceso:
-
-```text
-Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)
-```
-
-Wazuh asignó a esta entrada `event.action: session-started`. Los dos registros comparten host, proceso, PID, usuario y hora. Eso hace que la apertura sea un buen control: una regla demasiado amplia que solo comprobara `CRON` y `root` coincidiría con ambos eventos.
+La consulta recuperó una apertura y un cierre del mismo proceso, `CRON[68803]`, a las `01:25:01`. Wazuh asignó `session-started` a la apertura y `session-ended` al cierre. Elegí este par para comprobar si la regla distinguía la acción al mantenerse iguales el host, el usuario y el PID.
 
 ### 4. Creación de la regla en Wazuh
 
-Creé la regla en el espacio `Draft` de **Ruleset management**. Configuré una selección que exige que se cumplan simultáneamente estas cuatro condiciones:
+Creé la regla en el espacio `Draft` de **Ruleset management**. **Lógica de detección utilizada (fragmento YAML).** En el formulario de la regla configuré una selección que exige las cuatro condiciones simultáneamente:
 
 ```yaml
 detection:
@@ -513,6 +526,8 @@ Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session opened for use
 | Apertura de la misma sesión | `session-started` | Sin coincidencia | 1 regla evaluada, 0 coincidencias |
 
 **Objetivo cumplido.** Validé la lógica de la regla en el espacio `Test` con un caso positivo y un control. La apertura era un control útil porque también contenía `CRON` y `root`: una regla basada únicamente en esos dos campos habría coincidido con ambos registros. Al incluir `event.action: session-ended`, la regla seleccionó únicamente el cierre en el par evaluado.
+
+<a id="p06"></a>
 
 ## Prueba 06 — Detección automática de un cierre de sesión de CRON
 
@@ -573,17 +588,19 @@ La hora del registro original en Wazuh, `02:25:01 UTC` del 28 de diciembre, corr
 
 La actividad observada correspondía a una tarea programada rutinaria. Su valor para el laboratorio fue permitir una validación reproducible: en la Prueba 05 comprobé que la regla distingue la apertura del cierre; en la Prueba 06 confirmé que esa misma lógica funciona con la telemetría del equipo monitoreado.
 
+<a id="p07"></a>
+
 ## Prueba 07 — Triaje y cierre del hallazgo de CRON
 
-| Campo del ticket | Valor |
+| Campo del caso | Valor |
 |---|---|
-| Identificador | `SOC-007` |
+| Identificador interno del laboratorio | `SOC-007` |
 | Equipo | `kali-lab` (agente `002`) |
 | Regla | `Laboratorio - Cierre de sesión de root por CRON` |
 | Hora del evento | 27 de diciembre de 2026, `21:25:01` (Lima, UTC−5) |
 | Nivel de la regla | `low` |
 | Clasificación | Detección correcta de actividad programada esperada |
-| Decisión | Cerrado sin escalamiento |
+| Decisión | Investigación concluida, sin escalamiento |
 
 ### Pregunta de investigación
 
@@ -620,7 +637,11 @@ La línea 9 también menciona el ejecutable, pero programa una ejecución a las 
 
 ### Decisión del analista
 
-Cerré `SOC-007` sin escalamiento. La regla detectó correctamente el cierre de sesión y la evidencia del endpoint vincula esa sesión con una tarea programada cuyo horario, usuario y comando coinciden con la configuración observada. La conclusión se limita a esta ejecución.
+Documenté `SOC-007` como actividad programada esperada y concluí el análisis sin escalamiento. La línea 6 de `/etc/cron.d/sysstat` explica el minuto, el usuario y los argumentos observados. La clasificación corresponde a esta ejecución concreta.
 
 **Mejora identificada.** Para futuros casos, el triaje puede incorporar la línea `CRON ... CMD` junto con la apertura y el cierre. Ver el comando y sus argumentos permite distinguir entre tareas que utilizan la misma cuenta y el mismo ejecutable.
 
+
+## Conclusión operativa
+
+El laboratorio permitió seguir la telemetría desde el endpoint hasta una decisión de triaje documentada. La regla identifica un cierre de sesión privilegiada; para interpretar el hallazgo tuve que recuperar el comando asociado y contrastarlo con la programación del equipo. En este laboratorio, la regla sirve como prueba funcional del flujo de detección. Antes de usarla en monitoreo operativo, evaluaría la frecuencia de cierres rutinarios y qué condiciones justificarían una revisión por el analista.
