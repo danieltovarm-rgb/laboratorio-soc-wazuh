@@ -475,11 +475,43 @@ El agente `002` delimita el equipo utilizado para la prueba. La lógica de detec
 
 ![Configuración de la regla de cierre de sesión de root por CRON en el espacio Draft de Wazuh](05-regla-cron-root-draft.png)
 
-### 5. Criterios de validación
+### 5. Validación de la regla en el espacio `Test`
 
-| Caso | Acción observada en el evento | Resultado esperado al evaluar la regla | Resultado observado de la regla |
+Para comprobar que la regla distingue un cierre de sesión de una apertura, utilicé dos registros reales de Kali. Ambos corresponden a `CRON[68803]`, al usuario `root` y a la misma hora (`01:25:01`). Por eso, el proceso, el usuario y la hora por sí solos no bastan para distinguirlos. El campo decisivo para esta regla es `event.action`.
+
+Tras promover la regla de `Draft` a `Test`, abrí **Ruleset management → Log test**, seleccioné el espacio `Test` y elegí la integración asociada a la regla. Ejecuté cada registro por separado, manteniendo la misma configuración. En **Normalization** comprobé la acción que Wazuh extrajo del mensaje y en **Detection** revisé si coincidía mi regla `Laboratorio - Cierre de sesión de root por CRON`.
+
+#### Caso positivo — Cierre de sesión
+
+Introduje en **Log event** la línea original del cierre:
+
+```text
+Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session closed for user root
+```
+
+**Resultado observado.** En **Normalization**, Wazuh asignó `event.action: session-ended`. En **Detection**, mostró `1 rule evaluated, 1 matched` e identificó por nombre la regla `Laboratorio - Cierre de sesión de root por CRON`. El cierre produjo la coincidencia esperada.
+
+![Caso positivo: la pestaña Detection muestra la coincidencia de la regla con el cierre de sesión](05-regla-cron-positivo.png)
+
+#### Caso de control — Apertura de sesión
+
+Reemplacé el contenido de **Log event** por la línea original de apertura y repetí la prueba:
+
+```text
+Dec 28 01:25:01 kali CRON[68803]: pam_unix(cron:session): session opened for user root(uid=0) by root(uid=0)
+```
+
+**Resultado observado.** En **Normalization**, Wazuh asignó `event.action: session-started`. En **Detection**, mostró `No rules matched` y precisó `1 rule was evaluated and none matched this event`. Ese detalle confirma que el motor evaluó la regla y que la apertura quedó fuera de la selección.
+
+![Caso de control: la pestaña Detection confirma que se evaluó una regla y la apertura quedó sin coincidencia](05-regla-cron-control.png)
+
+### 6. Resultados y alcance
+
+| Caso | Acción observada en Normalization | Resultado esperado | Resultado observado en Detection |
 |---|---|---|---|
-| Positivo: cierre de la sesión de `root` por `CRON` | `session-ended` | Coincidencia | Pendiente |
-| Control: apertura de la misma sesión | `session-started` | Sin coincidencia | Pendiente |
+| Cierre de la sesión de `root` por `CRON` | `session-ended` | Coincidencia | 1 regla evaluada, 1 coincidencia con mi regla |
+| Apertura de la misma sesión | `session-started` | Sin coincidencia | 1 regla evaluada, 0 coincidencias |
 
-**Estado de la prueba.** La regla está creada en `Draft` y los dos eventos de prueba están identificados. El siguiente paso es evaluar la regla con ambos y registrar el resultado de cada caso.
+**Objetivo cumplido.** Validé la lógica de la regla en el espacio `Test` con un caso positivo y un control. La apertura era un control útil porque también contenía `CRON` y `root`: una regla basada únicamente en esos dos campos habría coincidido con ambos registros. Al incluir `event.action: session-ended`, la regla seleccionó únicamente el cierre en el par evaluado.
+
+**Siguiente etapa.** Configurar un detector que ejecute la regla sobre eventos nuevos de Kali y verificar un hallazgo en el dashboard. Esa prueba permitirá documentar su funcionamiento con la telemetría que ingresa al laboratorio.
